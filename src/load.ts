@@ -1,6 +1,6 @@
 /** Fetches what each page needs and shapes it like the sample data, so pages work the same way with either. */
-import { all, can, enc, get, session } from './api';
-import { clockNow, DAY, db, dropStubs, stubCustomer, stubVendor, type Db, type Line, type Order, type Product, type SubOrder, type Vendor } from './data';
+import { all, can, enc, get, onSession, session } from './api';
+import { clearStubs, clockNow, DAY, db, dropStubs, stubCustomer, stubVendor, type Db, type Line, type Order, type Product, type SubOrder, type Vendor } from './data';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type J = any;
@@ -23,7 +23,10 @@ const docNames = ['GST certificate', 'Owner PAN', 'BIS registration', 'Shop lice
 const toVendor = (v: J): Vendor => ({ id: v.id, shop: v.shop || 'New shop', owner: v.owner || 'Not given yet', area: v.area || 'Not given yet', phone: v.phone, status: v.status, joined: ms(v.joinedAt), rating: v.rating ?? 0, responseMin: v.responseMin ?? 0, commission: v.commissionPct, gateway: v.payoutLinked ? 'Linked' : 'Not linked', pickup: v.pickup, delivery: v.delivery, hours: v.hours, note: v.note ?? undefined, sells: v.sells.join(', '),
   docs: docNames.filter((n) => n !== 'BIS registration' || v.sells.some((s: string) => s !== 'Imitation')).map((name) => { const d = v.documents.find((x: J) => x.name === name); return { name, ref: d?.fileId ? 'Open file' : d ? 'Sample, no file' : 'Not sent', state: d?.state ?? 'Waiting', fileId: d?.fileId ?? undefined, sent: !!d }; }) });
 
-const capped = (what: string, r: { items: J[]; total: number }) => { if (r.total > r.items.length) db.notice = `Showing the latest ${r.items.length.toLocaleString('en-IN')} of ${r.total.toLocaleString('en-IN')} ${what}. Totals on this page cover only these.`; return r.items; };
+/** What each long list left out, by name, so the note shows only on pages with that list. */
+const notes: Record<string, string | undefined> = {};
+const capped = (what: string, r: { items: J[]; total: number }) => { notes[what] = r.total > r.items.length ? `Showing the latest ${r.items.length.toLocaleString('en-IN')} of ${r.total.toLocaleString('en-IN')} ${what}. Totals on this page cover only these.` : undefined; return r.items; };
+const listName: Partial<Record<string, string>> = { orders: 'orders', products: 'products', customers: 'customers', payments: 'payments', tickets: 'tickets', reviews: 'reviews', moves: 'stock changes', expenses: 'expenses', audit: 'entries', logins: 'sign-ins' };
 type Out = Partial<Db>;
 /** [role area needed, how to fetch] */
 const sources = {
@@ -77,10 +80,42 @@ const narrow: Partial<Record<string, Partial<Record<Source, (id: string) => stri
 };
 const empty: Out = { orders: [], products: [], vendors: [], customers: [], tickets: [], reviews: [], moves: [], batches: [], ready: [], expenses: [], coupons: [], audit: [], logins: [], banners: [], messages: [], policies: [], categories: [], subs: [], brands: [], attributes: [], staff: [], finance: undefined, overview: undefined };
 
+/** What was fetched before, so a page seen once opens at once and is refreshed behind the scenes. */
+const cache = new Map<string, { at: number; out: Out }>();
+let era = 0;
+/** After any change, and at sign-in and sign-out, nothing old may be shown. */
+export const forget = () => { cache.clear(); era++; };
+onSession.push(forget, clearStubs);
+const FRESH = 30_000;
+
+const plan = (page: string, id: string) => (pages[page]?.[1] ?? []).filter((s) => !sources[s][0] || can(sources[s][0])).map((s) => { const q = narrow[page]?.[s]?.(id) ?? '', own = s === 'ticket' || s === 'batch' ? id : ''; return { s, q, id: own, key: `${s}|${q}|${own}` }; });
+type Need = ReturnType<typeof plan>[number];
+async function fetchOne(n: Need): Promise<Out> {
+  const mine = era, out = await (sources[n.s][1] as (q?: string, id?: string) => Promise<Out>)(n.q, n.id);
+  if (mine === era) cache.set(n.key, { at: Date.now(), out });
+  return out;
+}
+const show = (needs: Need[], got: Out[]) => () => {
+  clockNow(); dropStubs(); Object.assign(db, empty, ...got); db.notice = needs.map((n) => notes[listName[n.s] ?? '']).find(Boolean);
+  if (!db.staff.length && session) db.staff = [{ id: session.account.id, name: session.account.name, email: '', role: session.account.role, last: Date.now(), on: true }];
+};
+/** The page from memory, if everything it needs is there. One order can come from the full list. */
+export function remembered(page: string, id: string) {
+  const needs = plan(page, id), got = needs.map((n) => cache.get(n.key) ?? cache.get(`${n.s}||${n.id}`));
+  if (got.some((g) => !g)) return null;
+  const whole = needs.every((n) => cache.has(n.key));
+  return { show: show(needs, got.map((g) => g!.out)), fresh: whole && got.every((g) => Date.now() - g!.at < FRESH) };
+}
 export async function loadPage(page: string, id: string) {
-  const want = pages[page]?.[1] ?? []; db.notice = undefined;
-  const got = await Promise.all(want.filter((s) => !sources[s][0] || can(sources[s][0])).map((s) => (sources[s][1] as (q?: string, id?: string) => Promise<Out>)(narrow[page]?.[s]?.(id) ?? '', id)));
-  return () => { clockNow(); dropStubs(); Object.assign(db, empty, ...got); if (!db.staff.length && session) db.staff = [{ id: session.account.id, name: session.account.name, email: '', role: session.account.role, last: Date.now(), on: true }]; };
+  const needs = plan(page, id);
+  return show(needs, await Promise.all(needs.map(fetchOne)));
+}
+/** Fetches the lists most pages share while the person reads the first page. One at a time, so it never slows a click. */
+const common: Source[] = ['orders', 'products', 'vendors', 'customers', 'finance', 'money', 'shopRates', 'categories', 'tickets', 'payouts', 'payments', 'tryOn'];
+let ahead = false;
+export async function loadAhead() {
+  if (ahead) return; ahead = true;
+  try { for (const s of common) if ((!sources[s][0] || can(sources[s][0])) && !cache.has(`${s}||`)) await fetchOne({ s, q: '', id: '', key: `${s}||` }); } catch { /* the page itself will say so if the server is down */ } finally { ahead = false; }
 }
 
 const toTicket = (t: J, messages: J[]) => ({ id: t.id, subject: t.subject, from: t.fromName ?? 'Customer', who: t.fromKind === 'customer' ? 'Customer' as const : 'Vendor' as const, type: t.topic, priority: t.priority, status: t.status, at: ms(t.at), ref: t.about, owner: t.owner ?? 'Unassigned', thread: messages.map((m) => ({ by: m.byKind === 'staff' ? m.byName : t.fromName ?? m.byName, at: ms(m.at), text: m.text })) });

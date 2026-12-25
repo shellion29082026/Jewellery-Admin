@@ -229,7 +229,7 @@ export const stubCustomer = (id: string, name: string) => { fresh.c.set(id, name
 export function dropStubs() {
   stubs.vendors = new Map([...fresh.v].map(([id, shop]) => [id, { id, shop, owner: '', area: '', phone: '', status: 'Active', joined: 0, rating: 0, responseMin: 0, commission: null, gateway: '', docs: [], pickup: true, delivery: true, hours: '', sells: '' }]));
   stubs.customers = new Map([...fresh.c].map(([id, name]) => [id, { id, name, phone: '', email: '', joined: 0, area: '', status: 'Active', tryOns: 0 }]));
-  fresh = { v: new Map(), c: new Map() };
 }
+export const clearStubs = () => { fresh = { v: new Map(), c: new Map() }; };
 export type Db = ReturnType<typeof build>;
 export const db: Db = build();

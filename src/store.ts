@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { live, session } from './api';
 import { db, NOW } from './data';
-import { loadPage } from './load';
+import { forget, loadAhead, loadPage, remembered } from './load';
 
 let version = 0;
 const listeners = new Set<() => void>();
@@ -27,9 +27,10 @@ export let load: { key: string; state: 'loading' | 'ready' | 'failed'; error?: s
 let ticket = 0;
 export async function open(page: string, id: string, quiet = false) {
   if (!live) return;
-  const mine = ++ticket, key = `${page}_${id}`;
+  const mine = ++ticket, key = `${page}_${id}`, before = quiet ? null : remembered(page, id);
+  if (before) { before.show(); load = { key, state: 'ready' }; emit(); if (before.fresh) return; quiet = true; }
   if (!quiet) { load = { key, state: 'loading' }; emit(); }
-  try { const show = await loadPage(page, id); if (mine !== ticket) return; show(); load = { key, state: 'ready' }; }
+  try { const show = await loadPage(page, id); if (mine !== ticket) return; show(); load = { key, state: 'ready' }; void loadAhead(); }
   catch (e) { if (mine !== ticket) return; if (quiet) { say((e as Error).message, true); return; } load = { key, state: 'failed', error: (e as Error).message }; }
   emit();
 }
@@ -41,7 +42,7 @@ export async function act(action: string, target: string, call: () => Promise<un
   if (live) {
     if (busy) { say('Still saving your last change', true); return false; }
     busy = true;
-    try { await call(); say(opts.done ?? action); const h = hash(), i = h.indexOf('_'); await open(i < 0 ? h : h.slice(0, i), i < 0 ? '' : h.slice(i + 1), true); return true; }
+    try { await call(); forget(); say(opts.done ?? action); const h = hash(), i = h.indexOf('_'); await open(i < 0 ? h : h.slice(0, i), i < 0 ? '' : h.slice(i + 1), true); return true; }
     catch (e) { say((e as Error).message, true); return false; }
     finally { busy = false; }
   }
